@@ -72,16 +72,16 @@ function eventUrl(uid) {
 
 
 function extractDavEventHrefs(xml, baseUrl) {
-  const blocks = String(xml).match(/<(?:[A-Za-z0-9_-]+:)?response\\b[\\s\\S]*?<\\/(?:[A-Za-z0-9_-]+:)?response>/gi) || [];
+  const blocks = String(xml).match(/<(?:[A-Za-z0-9_-]+:)?response\b[\s\S]*?<\/(?:[A-Za-z0-9_-]+:)?response>/gi) || [];
   const hrefs = [];
   for (const block of blocks) {
-    const hrefMatch = block.match(/<(?:[A-Za-z0-9_-]+:)?href[^>]*>([^<]+)<\\/(?:[A-Za-z0-9_-]+:)?href>/i);
+    const hrefMatch = block.match(/<(?:[A-Za-z0-9_-]+:)?href[^>]*>([^<]+)<\/(?:[A-Za-z0-9_-]+:)?href>/i);
     if (!hrefMatch) continue;
     const href = decodeXml(hrefMatch[1].trim());
     let url;
     try { url = new URL(href, baseUrl).toString(); } catch { continue; }
-    const isCollection = /<(?:[A-Za-z0-9_-]+:)?collection\\b/i.test(block);
-    const isIcs = /\\.ics(?:$|[?#])/i.test(url) || /text\\/calendar/i.test(block);
+    const isCollection = /<(?:[A-Za-z0-9_-]+:)?collection\b/i.test(block);
+    const isIcs = /\.ics(?:$|[?#])/i.test(url) || /text\/calendar/i.test(block);
     if (!isCollection && isIcs) hrefs.push(url);
   }
   return [...new Set(hrefs)];
@@ -164,7 +164,7 @@ async function listCalendarEvents(startIso, endIso) {
 
     const responseText = String(body);
     const chunks = [];
-    const re = /<(?:[A-Za-z0-9_-]+:)?calendar-data[^>]*>([\\s\\S]*?)<\\/(?:[A-Za-z0-9_-]+:)?calendar-data>/gi;
+    const re = /<(?:[A-Za-z0-9_-]+:)?calendar-data[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?calendar-data>/gi;
     let match;
     while ((match = re.exec(responseText))) chunks.push(decodeXml(match[1]));
 
