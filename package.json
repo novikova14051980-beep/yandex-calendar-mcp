@@ -12,7 +12,8 @@
     "imapflow": "^1.0.0",
     "mailparser": "^3.7.0",
     "nodemailer": "^7.0.0",
-    "zod": "^3.25.76"
+    "zod": "^3.25.76",
+    "ical.js": "^2.2.1"
   },
   "engines": {
     "node": ">=20"
