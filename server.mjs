@@ -4,6 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { expandIcsInstances } from "./calendar-recurrence.mjs";
 
 const PORT = Number(process.env.PORT || 10000);
 const YANDEX_EMAIL = process.env.YANDEX_EMAIL;
@@ -69,73 +70,34 @@ function eventUrl(uid) {
   return `${calendarCollectionUrl()}${encodeURIComponent(uid)}.ics`;
 }
 
-function unfoldIcs(text = "") {
-  return String(text).replace(/\r?\n[ \t]/g, "");
-}
-
-function icsValue(block, name) {
-  const re = new RegExp(`^${name}(?:;[^:]*)?:(.*)$`, "mi");
-  const match = unfoldIcs(block).match(re);
-  return match ? match[1].trim() : null;
-}
-
-function parseIcsDate(raw) {
-  if (!raw) return null;
-  const value = raw.trim();
-  let m = value.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/);
-  if (m) return new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
-  m = value.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})$/);
-  if (m) return new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
-  m = value.match(/^(\d{4})(\d{2})(\d{2})$/);
-  if (m) return new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], 0, 0, 0));
-  return null;
-}
-
-function parseEventsFromIcs(ics) {
-  const unfolded = unfoldIcs(ics);
-  const blocks = unfolded.match(/BEGIN:VEVENT[\s\S]*?END:VEVENT/g) || [];
-  return blocks.map((block) => {
-    const startRaw = icsValue(block, "DTSTART");
-    const endRaw = icsValue(block, "DTEND");
-    const start = parseIcsDate(startRaw);
-    const end = parseIcsDate(endRaw);
-    return {
-      uid: icsValue(block, "UID"),
-      title: (icsValue(block, "SUMMARY") || "").replace(/\\,/g, ",").replace(/\\;/g, ";").replace(/\\n/g, "\n"),
-      start_raw: startRaw,
-      end_raw: endRaw,
-      start_iso: start ? start.toISOString() : null,
-      end_iso: end ? end.toISOString() : null,
-      description: (icsValue(block, "DESCRIPTION") || "").replace(/\\n/g, "\n"),
-      telemost_url: icsValue(block, "X-TELEMOST-CONFERENCE"),
-    };
-  });
-}
-
-function eventOverlaps(event, startIso, endIso) {
-  const rangeStart = new Date(startIso);
-  const rangeEnd = new Date(endIso);
-  const start = event.start_iso ? new Date(event.start_iso) : null;
-  const end = event.end_iso ? new Date(event.end_iso) : start;
-  if (!start || Number.isNaN(start.getTime())) return false;
-  const effectiveEnd = end && !Number.isNaN(end.getTime()) ? end : start;
-  return start < rangeEnd && effectiveEnd >= rangeStart;
-}
 
 function extractDavEventHrefs(xml, baseUrl) {
-  const blocks = String(xml).match(/<(?:[A-Za-z0-9_-]+:)?response\b[\s\S]*?<\/(?:[A-Za-z0-9_-]+:)?response>/gi) || [];
+  const blocks = String(xml).match(/<(?:[A-Za-z0-9_-]+:)?response\\b[\\s\\S]*?<\\/(?:[A-Za-z0-9_-]+:)?response>/gi) || [];
   const hrefs = [];
   for (const block of blocks) {
-    const hrefMatch = block.match(/<(?:[A-Za-z0-9_-]+:)?href[^>]*>([^<]+)<\/(?:[A-Za-z0-9_-]+:)?href>/i);
+    const hrefMatch = block.match(/<(?:[A-Za-z0-9_-]+:)?href[^>]*>([^<]+)<\\/(?:[A-Za-z0-9_-]+:)?href>/i);
     if (!hrefMatch) continue;
     const href = decodeXml(hrefMatch[1].trim());
     let url;
     try { url = new URL(href, baseUrl).toString(); } catch { continue; }
-    const isCollection = /<(?:[A-Za-z0-9_-]+:)?collection\b/i.test(block);
-    const isIcs = /\.ics(?:$|[?#])/i.test(url) || /text\/calendar/i.test(block);
+    const isCollection = /<(?:[A-Za-z0-9_-]+:)?collection\\b/i.test(block);
+    const isIcs = /\\.ics(?:$|[?#])/i.test(url) || /text\\/calendar/i.test(block);
     if (!isCollection && isIcs) hrefs.push(url);
   }
   return [...new Set(hrefs)];
+}
+
+function dedupeAndSortEvents(events) {
+  const map = new Map();
+  for (const event of events) {
+    if (!event?.uid || !event?.start_iso) continue;
+    const key = event.uid + "|" + (event.recurrence_id || event.start_iso);
+    map.set(key, event);
+  }
+  return [...map.values()].sort(
+    (x, y) => new Date(x.start_iso) - new Date(y.start_iso) ||
+      String(x.title || "").localeCompare(String(y.title || ""))
+  );
 }
 
 async function listCalendarEventsViaPropfind(startIso, endIso) {
@@ -154,7 +116,7 @@ async function listCalendarEventsViaPropfind(startIso, endIso) {
   });
 
   const hrefs = extractDavEventHrefs(String(body), calendarCollectionUrl());
-  console.log(`[CALENDAR] PROPFIND fallback found ${hrefs.length} event resources`);
+  console.log("[CALENDAR] PROPFIND fallback found " + hrefs.length + " event resources");
 
   const events = [];
   const batchSize = 8;
@@ -163,18 +125,16 @@ async function listCalendarEventsViaPropfind(startIso, endIso) {
     const results = await Promise.all(batch.map(async (url) => {
       try {
         const { body: ics } = await yandexFetch(url, { method: "GET", headers: authHeaders() });
-        return parseEventsFromIcs(String(ics));
+        return expandIcsInstances(String(ics), startIso, endIso, "Europe/Moscow");
       } catch (error) {
-        console.warn(`[CALENDAR] GET fallback skipped one resource: ${error.message}`);
+        console.warn("[CALENDAR] GET fallback skipped one resource: " + error.message);
         return [];
       }
     }));
     events.push(...results.flat());
   }
 
-  return events
-    .filter((event) => event.uid && eventOverlaps(event, startIso, endIso))
-    .sort((a, b) => String(a.start_iso || a.start_raw).localeCompare(String(b.start_iso || b.start_raw)));
+  return dedupeAndSortEvents(events);
 }
 
 async function listCalendarEvents(startIso, endIso) {
@@ -202,18 +162,26 @@ async function listCalendarEvents(startIso, endIso) {
       body: xml,
     });
 
-    const text = String(body);
+    const responseText = String(body);
     const chunks = [];
-    const re = /<(?:[A-Za-z0-9_-]+:)?calendar-data[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?calendar-data>/gi;
+    const re = /<(?:[A-Za-z0-9_-]+:)?calendar-data[^>]*>([\\s\\S]*?)<\\/(?:[A-Za-z0-9_-]+:)?calendar-data>/gi;
     let match;
-    while ((match = re.exec(text))) chunks.push(decodeXml(match[1]));
+    while ((match = re.exec(responseText))) chunks.push(decodeXml(match[1]));
 
-    const events = chunks.flatMap(parseEventsFromIcs).filter((event) => event.uid);
-    events.sort((a, b) => String(a.start_iso || a.start_raw).localeCompare(String(b.start_iso || b.start_raw)));
-    console.log(`[CALENDAR] REPORT returned ${events.length} events`);
-    return events;
+    const events = chunks.flatMap((ics) => {
+      try {
+        return expandIcsInstances(ics, startIso, endIso, "Europe/Moscow");
+      } catch (error) {
+        console.warn("[CALENDAR] REPORT resource skipped: " + error.message);
+        return [];
+      }
+    });
+
+    const result = dedupeAndSortEvents(events);
+    console.log("[CALENDAR] REPORT expanded " + result.length + " actual instances in requested range");
+    return result;
   } catch (error) {
-    console.warn(`[CALENDAR] REPORT failed (${error.message}); using PROPFIND+GET fallback`);
+    console.warn("[CALENDAR] REPORT failed (" + error.message + "); using PROPFIND+GET fallback");
     return listCalendarEventsViaPropfind(startIso, endIso);
   }
 }
