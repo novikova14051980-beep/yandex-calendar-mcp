@@ -1,8 +1,8 @@
 import express from "express";
-import { randomUUID } from "node:crypto";
+import { ImapFlow } from "imapflow";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+
 import { z } from "zod";
 import { expandIcsInstances } from "./calendar-recurrence.mjs";
 
@@ -52,14 +52,55 @@ async function readBodySafe(response) {
   try { return JSON.parse(text); } catch { return text; }
 }
 
+const upstreamStats = { requests: 0, failures: 0, retries: 0, last_error: null };
+let activeUpstream = 0;
+const waiters = [];
+async function acquireUpstream() {
+  if (activeUpstream < 4) { activeUpstream++; return; }
+  if (waiters.length >= 32) throw new Error("Upstream queue full");
+  await new Promise((resolve, reject) => {
+    const entry = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      const i = waiters.indexOf(entry);
+      if (i >= 0) waiters.splice(i, 1);
+      reject(new Error("Upstream queue timeout"));
+    }, 10000);
+    waiters.push(entry);
+  });
+}
+function releaseUpstream() {
+  const next = waiters.shift();
+  if (next) next(); else activeUpstream--;
+}
 async function yandexFetch(url, options = {}) {
-  const response = await fetch(url, options);
-  const body = await readBodySafe(response);
-  if (!response.ok) {
-    const detail = typeof body === "string" ? body : JSON.stringify(body);
-    throw new Error(`Yandex API ${response.status}: ${detail}`);
-  }
-  return { response, body };
+  const method = (options.method || "GET").toUpperCase();
+  const safe = ["GET","HEAD","REPORT","PROPFIND"].includes(method);
+  await acquireUpstream();
+  try {
+    for (let attempt = 0; ; attempt++) {
+      let response;
+      try {
+        upstreamStats.requests++;
+        response = await fetch(url, { ...options, signal: AbortSignal.timeout(12000) });
+        const body = await readBodySafe(response);
+        if (!response.ok) {
+          const err = new Error("Yandex API HTTP " + response.status);
+          err.status = response.status;
+          throw err;
+        }
+        return { response, body };
+      } catch (error) {
+        upstreamStats.failures++;
+        upstreamStats.last_error = { service: new URL(url).hostname, code: error.status || error.cause?.code || error.name, at: new Date().toISOString() };
+        console.warn("[UPSTREAM]", JSON.stringify(upstreamStats.last_error));
+        const retryAfter = response?.headers.get("retry-after");
+        const delay = retryAfter ? (/^\d+$/.test(retryAfter) ? Number(retryAfter)*1000 : Math.max(0,Date.parse(retryAfter)-Date.now())) : 700;
+        if (!safe || attempt >= 1 || (error.status && ![429,502,503,504].includes(error.status)) || !Number.isFinite(delay) || delay > 3000) throw error;
+        upstreamStats.retries++;
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+  } finally { releaseUpstream(); }
 }
 
 function calendarCollectionUrl() {
@@ -119,7 +160,7 @@ async function listCalendarEventsViaPropfind(startIso, endIso) {
   console.log("[CALENDAR] PROPFIND fallback found " + hrefs.length + " event resources");
 
   const events = [];
-  const batchSize = 8;
+  const batchSize = 4;
   for (let i = 0; i < hrefs.length; i += batchSize) {
     const batch = hrefs.slice(i, i + batchSize);
     const results = await Promise.all(batch.map(async (url) => {
@@ -252,7 +293,28 @@ function jsonText(data) {
 }
 
 function buildMcpServer() {
-  const server = new McpServer({ name: "yandex-calendar-mcp", version: "1.1.2" });
+  const server = new McpServer({ name: "yandex-calendar-mcp", version: "1.2.0" });
+  server.tool("connection_status", "Check MCP, CalDAV and IMAP independently; return latency, process resources and recent upstream errors. Read only.", {}, async () => {
+    const probe = async fn => {
+      const started = Date.now();
+      try { await fn(); return { ok: true, latency_ms: Date.now()-started }; }
+      catch (e) { return { ok: false, latency_ms: Date.now()-started, code: e.status || e.code || e.name }; }
+    };
+    const [calendar, mail] = await Promise.all([
+      probe(async () => {
+        await yandexFetch(calendarCollectionUrl(), { method: "PROPFIND", headers: authHeaders({ Depth: "0", "Content-Type": "application/xml" }), body: '<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>' });
+      }),
+      probe(async () => {
+        const client = new ImapFlow({host:"imap.yandex.ru",port:993,secure:true,auth:{user:YANDEX_EMAIL,pass:process.env.YANDEX_MAIL_APP_PASSWORD},logger:false,connectionTimeout:8000,greetingTimeout:8000,socketTimeout:8000});
+        client.on("error", () => {});
+        const timer = setTimeout(() => client.close(), 10000);
+        try { await client.connect(); await client.noop(); }
+        finally { clearTimeout(timer); client.close(); }
+      })
+    ]);
+    const mem = process.memoryUsage();
+    return jsonText({mcp:{ok:true,transport:"stateless-json",uptime_seconds:Math.round(process.uptime()),active_requests:activeRequests,rss_mb:Math.round(mem.rss/1048576),heap_mb:Math.round(mem.heapUsed/1048576),cpu_usage_us:process.cpuUsage()},calendar,mail,upstream:{...upstreamStats,active:activeUpstream,queued:waiters.length}});
+  });
 
   server.tool(
     "list_yandex_events",
@@ -427,39 +489,35 @@ app.get("/", (_req, res) => res.status(200).send("Yandex Calendar MCP is running
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
 const mcpPath = `/mcp/${MCP_PATH_SECRET}`;
-const sessions = new Map();
-
+let activeRequests = 0;
 app.all(mcpPath, async (req, res) => {
+  if (req.method !== "POST") {
+    res.set("Allow", "POST").status(405).json({jsonrpc:"2.0",error:{code:-32000,message:"Method not allowed"},id:null});
+    return;
+  }
+  activeRequests++;
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  const server = buildMcpServer();
+  let finished = false;
+  const cleanup = async () => {
+    if (finished) return;
+    finished = true;
+    activeRequests--;
+    try { await server.close(); } catch {}
+  };
+  res.once("finish", cleanup);
+  res.once("close", () => {
+    if (!res.writableFinished) console.warn("[MCP] response closed before finish");
+    void cleanup();
+  });
   try {
-    const sessionId = req.headers["mcp-session-id"];
-    let transport;
-    if (sessionId && sessions.has(sessionId)) {
-      console.log("[MCP] continuing existing session");
-      transport = sessions.get(sessionId);
-    } else if (req.method === "POST" && isInitializeRequest(req.body)) {
-      console.log("[MCP] initialize request received");
-      transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => randomUUID(),
-        onsessioninitialized: (id) => {
-          console.log("[MCP] session initialized");
-          sessions.set(id, transport);
-        },
-      });
-      transport.onclose = () => {
-        if (transport.sessionId) sessions.delete(transport.sessionId);
-        console.log("[MCP] session closed");
-      };
-      const server = buildMcpServer();
-      await server.connect(transport);
-    } else {
-      console.warn(`[MCP] rejected request: method=${req.method} session=${sessionId ? "present" : "absent"}`);
-      res.status(sessionId ? 404 : 400).json({ jsonrpc: "2.0", error: { code: -32000, message: sessionId ? "Session not found" : "Initialize request required" }, id: null });
-      return;
-    }
-    await transport.handleRequest(req, res, req.body);
+    await server.connect(transport);
+    await transport.handleRequest(req,res,req.body);
   } catch (error) {
-    console.error("[MCP] server error", error);
-    if (!res.headersSent) res.status(500).json({ error: "MCP server error" });
+    console.error("[MCP] request failed", error.name, error.code || "");
+    if (!res.headersSent) res.status(500).json({jsonrpc:"2.0",error:{code:-32603,message:"MCP server error"},id:null});
+    else if (!res.writableEnded) res.end();
+    await cleanup();
   }
 });
 
